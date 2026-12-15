@@ -7,6 +7,8 @@
 //! only owns the persistence shape so the admin UI can wire up its forms
 //! against a stable contract.
 
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::extract::Query;
@@ -17,7 +19,8 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tracing::info;
+use sha2::{Digest, Sha256};
+use tracing::{info, warn};
 
 use crate::{app_status::AppStatus, AppState};
 
@@ -156,6 +159,7 @@ pub async fn delete_item(
     }
     let _ = state.notify.send(crate::NotifyKind::PlaylistChanged);
     persist(state.config.clone()).await?;
+    maintain_media(&state).await;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -445,16 +449,15 @@ pub async fn upload_media(
     }
 
     let dir = media_dir();
-    let target = unique_path(dir.join(&file_name));
-    let path_str = target.display().to_string();
     let size = body.len();
     // The engine runs on two tokio worker threads. A synchronous write of a
     // multi-hundred-MB file used to occupy one of them for seconds, starving
     // both the 50ms scheduler tick and the obs-ws socket task — the broadcast
     // froze for as long as the upload took.
-    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        std::fs::create_dir_all(&dir)?;
-        std::fs::write(&target, &body)
+    let dir_for_write = dir.clone();
+    let file_name_for_write = file_name.clone();
+    let (target, reused) = tokio::task::spawn_blocking(move || {
+        store_uploaded(&dir_for_write, &file_name_for_write, &body)
     })
     .await
     .map_err(|e| {
@@ -469,13 +472,19 @@ pub async fn upload_media(
             format!("写入文件失败: {e}"),
         )
     })?;
+    let path_str = target.display().to_string();
 
-    info!("stored uploaded media at {}", path_str);
+    if reused {
+        info!("reused existing uploaded media at {}", path_str);
+    } else {
+        info!("stored uploaded media at {}", path_str);
+    }
     Ok(Json(json!({
         "ok": true,
         "path": path_str,
         "name": file_name,
         "size": size,
+        "reused": reused,
     })))
 }
 
@@ -515,6 +524,379 @@ fn unique_path(p: std::path::PathBuf) -> std::path::PathBuf {
         }
     }
     p
+}
+
+/// Store an uploaded file into `dir`, reusing an identical existing copy.
+///
+/// Repeated imports of the same source file (the same programme re-added, or
+/// a browser upload retried) used to write a fresh full-size copy every time
+/// (`clip.mp4`, `clip-1.mp4`, `clip-2.mp4`, …) into the media folder. The
+/// folder is only a cache for browser uploads — if a byte-identical file is
+/// already there, return its path instead of duplicating it on disk.
+fn store_uploaded(dir: &Path, file_name: &str, body: &[u8]) -> std::io::Result<(PathBuf, bool)> {
+    std::fs::create_dir_all(dir)?;
+    let size = body.len() as u64;
+    let mut same_size: Vec<PathBuf> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_file() && meta.len() == size {
+                same_size.push(path);
+            }
+        }
+    }
+    if !same_size.is_empty() {
+        // Same length is cheap to filter; only then hash the candidates.
+        let incoming = sha256_bytes(body);
+        for candidate in same_size {
+            if sha256_file(&candidate)
+                .map(|hash| hash == incoming)
+                .unwrap_or(false)
+            {
+                return Ok((candidate, true));
+            }
+        }
+    }
+    let target = unique_path(dir.join(file_name));
+    std::fs::write(&target, body)?;
+    Ok((target, false))
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.finalize().into()
+}
+
+fn sha256_file(path: &Path) -> std::io::Result<[u8; 32]> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().into())
+}
+
+/* ----------------------- uploaded-media housekeeping --------------------- */
+
+/// Keep freshly-written files for this long before garbage collecting them:
+/// an upload response reaches the browser a moment before the follow-up
+/// `POST /api/playlist/item` references it, and cleanup must not race that.
+const MEDIA_GC_GRACE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MediaCleanupStats {
+    pub removed_files: usize,
+    pub freed_bytes: u64,
+    pub repointed_refs: usize,
+    pub config_changed: bool,
+}
+
+struct MediaFile {
+    path: PathBuf,
+    /// Canonical path, used as the identity when matching playlist refs.
+    key: PathBuf,
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+struct ScannedMedia {
+    files: Vec<MediaFile>,
+    /// Canonical key of a duplicate copy -> path string of the kept copy.
+    replacements: HashMap<PathBuf, String>,
+}
+
+fn canonical_key(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// `clip-1.mp4` / `clip-2.mp4` were created by `unique_path`; prefer the
+/// plain original name as the copy we keep when merging identical files.
+fn looks_dedup_suffixed(path: &Path) -> bool {
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let Some(idx) = stem.rfind('-') else {
+        return false;
+    };
+    let tail = &stem[idx + 1..];
+    !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit())
+}
+
+fn scan_media(dir: &Path) -> ScannedMedia {
+    let mut files: Vec<MediaFile> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            files.push(MediaFile {
+                key: canonical_key(&path),
+                path,
+                size: meta.len(),
+                modified: meta.modified().ok(),
+            });
+        }
+    }
+
+    let mut replacements: HashMap<PathBuf, String> = HashMap::new();
+    // Identical copies always share a byte size, so only same-size groups
+    // need hashing; a library with no duplicates costs just a read_dir.
+    let mut by_size: HashMap<u64, Vec<usize>> = HashMap::new();
+    for (i, file) in files.iter().enumerate() {
+        by_size.entry(file.size).or_default().push(i);
+    }
+    for indices in by_size.values() {
+        if indices.len() < 2 {
+            continue;
+        }
+        let mut by_hash: HashMap<[u8; 32], Vec<usize>> = HashMap::new();
+        for &i in indices {
+            if let Ok(hash) = sha256_file(&files[i].path) {
+                by_hash.entry(hash).or_default().push(i);
+            }
+        }
+        for group in by_hash.values() {
+            if group.len() < 2 {
+                continue;
+            }
+            let mut ranked = group.clone();
+            ranked.sort_by(|&a, &b| {
+                let name_len = |i: usize| {
+                    files[i]
+                        .path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().chars().count())
+                        .unwrap_or(0)
+                };
+                looks_dedup_suffixed(&files[a].path)
+                    .cmp(&looks_dedup_suffixed(&files[b].path))
+                    .then_with(|| name_len(a).cmp(&name_len(b)))
+                    .then_with(|| files[a].path.cmp(&files[b].path))
+            });
+            let keep = files[ranked[0]].path.to_string_lossy().to_string();
+            for &i in &ranked[1..] {
+                replacements.insert(files[i].key.clone(), keep.clone());
+            }
+        }
+    }
+    ScannedMedia {
+        files,
+        replacements,
+    }
+}
+
+fn replace_path(replacements: &HashMap<PathBuf, String>, raw: &str) -> Option<String> {
+    let key = canonical_key(Path::new(raw));
+    replacements.get(&key).cloned()
+}
+
+fn apply_replacements_to_items(
+    replacements: &HashMap<PathBuf, String>,
+    items: &mut [crate::config::ProgramEntry],
+) -> usize {
+    let mut repointed = 0usize;
+    for item in items.iter_mut() {
+        if let Some(new_path) = replace_path(replacements, &item.file_path) {
+            if new_path != item.file_path {
+                item.file_path = new_path;
+                repointed += 1;
+            }
+        }
+    }
+    repointed
+}
+
+fn apply_replacements_to_cfg(
+    replacements: &HashMap<PathBuf, String>,
+    cfg: &mut crate::config::Config,
+) -> usize {
+    let mut repointed = apply_replacements_to_items(replacements, &mut cfg.playlist.items);
+    for bumper in cfg.playlist.bumpers.iter_mut() {
+        let content = &mut bumper.content;
+        if let Some(new_path) = replace_path(replacements, &content.file_path) {
+            if new_path != content.file_path {
+                content.file_path = new_path;
+                repointed += 1;
+            }
+        }
+    }
+    repointed
+}
+
+fn collect_cfg_refs(cfg: &crate::config::Config) -> Vec<String> {
+    let mut refs: Vec<String> = Vec::with_capacity(cfg.playlist.items.len() * 2);
+    refs.extend(cfg.playlist.items.iter().map(|p| p.file_path.clone()));
+    refs.extend(
+        cfg.playlist
+            .bumpers
+            .iter()
+            .map(|b| b.content.file_path.clone()),
+    );
+    refs
+}
+
+/// Remove unreferenced files from `dir`, skipping anything modified within
+/// `grace` of `now`. Returns (removed_count, freed_bytes).
+fn prune_unreferenced(
+    files: &[MediaFile],
+    referenced: &HashSet<PathBuf>,
+    now: std::time::SystemTime,
+    grace: std::time::Duration,
+) -> (usize, u64) {
+    let mut removed = 0usize;
+    let mut freed = 0u64;
+    for file in files {
+        if referenced.contains(&file.key) {
+            continue;
+        }
+        if let Some(modified) = file.modified {
+            if now
+                .duration_since(modified)
+                .map(|age| age < grace)
+                .unwrap_or(false)
+            {
+                continue;
+            }
+        }
+        match std::fs::remove_file(&file.path) {
+            Ok(()) => {
+                removed += 1;
+                freed += file.size;
+            }
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    path = %file.path.display(),
+                    "media cleanup: could not remove unused file"
+                );
+            }
+        }
+    }
+    (removed, freed)
+}
+
+/// Remove duplicates and orphans from the plugin's media folder.
+///
+/// Uploaded files are copied into `media/` because a browser file picker
+/// cannot reveal the source path. That folder is a cache, not an archive:
+/// identical copies are merged onto one file (repointing playlist, bumpers
+/// and saved presets) and files nothing references are deleted. Repeatedly
+/// adding the same programme therefore stops multiplying full-size copies.
+pub fn maintain_media_blocking(
+    config: &Arc<parking_lot::RwLock<crate::config::Config>>,
+) -> MediaCleanupStats {
+    let dir = media_dir();
+    let scanned = scan_media(&dir);
+    let mut stats = MediaCleanupStats::default();
+    if scanned.files.is_empty() {
+        return stats;
+    }
+
+    // Saved presets carry their own references: rewrite them onto the kept
+    // copy first, or their paths would dangle once the duplicate is removed.
+    let mut preset_refs: Vec<String> = Vec::new();
+    for (path, preset) in crate::presets::load_all_with_paths() {
+        let mut updated = preset.clone();
+        let mut repointed = apply_replacements_to_items(&scanned.replacements, &mut updated.items);
+        for bumper in updated.bumpers.iter_mut() {
+            if let Some(new_path) = replace_path(&scanned.replacements, &bumper.content.file_path) {
+                if new_path != bumper.content.file_path {
+                    bumper.content.file_path = new_path;
+                    repointed += 1;
+                }
+            }
+        }
+        let effective = if repointed > 0 {
+            match crate::presets::save_at(&path, &updated) {
+                Ok(()) => {
+                    stats.repointed_refs += repointed;
+                    updated
+                }
+                Err(e) => {
+                    warn!(
+                        error = %e,
+                        "media cleanup: could not update preset {}; keeping its file references",
+                        path.display()
+                    );
+                    preset
+                }
+            }
+        } else {
+            preset
+        };
+        preset_refs.extend(effective.items.iter().map(|p| p.file_path.clone()));
+        preset_refs.extend(
+            effective
+                .bumpers
+                .iter()
+                .map(|b| b.content.file_path.clone()),
+        );
+    }
+
+    // Point the live playlist at the kept copies; persist only if changed.
+    let mut live_refs: Vec<String>;
+    {
+        let mut cfg = config.write();
+        let repointed = apply_replacements_to_cfg(&scanned.replacements, &mut cfg);
+        live_refs = collect_cfg_refs(&cfg);
+        if repointed > 0 {
+            stats.repointed_refs += repointed;
+            stats.config_changed = true;
+            if let Err(e) = cfg.save_atomic(&crate::config_path()) {
+                warn!(error = %e, "media cleanup: could not persist repointed playlist");
+            }
+        }
+    }
+
+    let mut referenced: HashSet<PathBuf> = HashSet::new();
+    for raw in live_refs.drain(..).chain(preset_refs) {
+        referenced.insert(canonical_key(Path::new(&raw)));
+    }
+    let (removed, freed) = prune_unreferenced(
+        &scanned.files,
+        &referenced,
+        std::time::SystemTime::now(),
+        MEDIA_GC_GRACE,
+    );
+    stats.removed_files = removed;
+    stats.freed_bytes = freed;
+    stats
+}
+
+/// Run the media folder housekeeping off the async workers. Best-effort:
+/// failures are logged, never surfaced as a failed playlist mutation.
+async fn maintain_media(state: &Arc<AppState>) {
+    let config = state.config.clone();
+    match tokio::task::spawn_blocking(move || maintain_media_blocking(&config)).await {
+        Ok(stats) => {
+            if stats.config_changed {
+                let _ = state.notify.send(crate::NotifyKind::PlaylistChanged);
+            }
+            if stats.removed_files > 0 || stats.repointed_refs > 0 {
+                info!(
+                    "media cleanup: removed {} unused file(s), freed {:.1} MB, merged {} duplicate reference(s)",
+                    stats.removed_files,
+                    stats.freed_bytes as f64 / (1024.0 * 1024.0),
+                    stats.repointed_refs
+                );
+            }
+        }
+        Err(e) => warn!(error = %e, "media cleanup task failed"),
+    }
 }
 
 /// Minimal percent-decoding for the `X-File-Name` header (file names can be
@@ -707,6 +1089,7 @@ pub async fn load_preset(
     let items = apply_preset(&state, preset);
     let _ = state.notify.send(crate::NotifyKind::PlaylistChanged);
     persist(state.config.clone()).await?;
+    maintain_media(&state).await;
     info!("preset loaded: {} ({} items)", payload.name, items);
     Ok(Json(
         json!({ "ok": true, "name": payload.name, "items": items }),
@@ -744,6 +1127,7 @@ pub async fn delete_preset(
 ) -> Result<Json<Value>, (StatusCode, String)> {
     require_token(&state, &headers)?;
     crate::presets::delete(&payload.name).map_err(|e| (StatusCode::NOT_FOUND, format!("{e:#}")))?;
+    maintain_media(&state).await;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -814,4 +1198,165 @@ async fn persist(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("join: {e}")))?
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("save: {e}")))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "tvbs-media-test-{}-{}-{}",
+                std::process::id(),
+                tag,
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            TempDir(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn program(id: &str, path: &Path) -> crate::config::ProgramEntry {
+        crate::config::ProgramEntry {
+            id: id.to_string(),
+            name: id.to_string(),
+            file_path: path.to_string_lossy().to_string(),
+            start_at_ms: 0,
+            declared_duration_ms: 1_000,
+            detected_duration_ms: None,
+            kind: crate::config::ProgramKind::Primary,
+            notes: None,
+        }
+    }
+
+    fn file_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn duplicate_upload_reuses_existing_copy() {
+        let dir = TempDir::new("dedupe");
+        let (first, reused) = store_uploaded(dir.path(), "clip.mp4", b"same-bytes").unwrap();
+        assert!(!reused);
+        assert_eq!(first, dir.path().join("clip.mp4"));
+
+        let (again, reused) = store_uploaded(dir.path(), "clip.mp4", b"same-bytes").unwrap();
+        assert!(reused);
+        assert_eq!(again, first);
+        assert_eq!(file_names(dir.path()), vec!["clip.mp4"]);
+
+        // Same bytes under another name is still the same programme file.
+        let (renamed, reused) =
+            store_uploaded(dir.path(), "other-name.mp4", b"same-bytes").unwrap();
+        assert!(reused);
+        assert_eq!(renamed, first);
+        assert_eq!(file_names(dir.path()), vec!["clip.mp4"]);
+    }
+
+    #[test]
+    fn same_name_different_content_keeps_separate_copy() {
+        let dir = TempDir::new("unique");
+        // Same byte length on purpose: dedupe must compare content, not size.
+        let (first, _) = store_uploaded(dir.path(), "clip.mp4", b"one").unwrap();
+        let (second, reused) = store_uploaded(dir.path(), "clip.mp4", b"two").unwrap();
+        assert!(!reused);
+        assert_ne!(first, second);
+        assert!(second.ends_with("clip-1.mp4"));
+        assert_eq!(std::fs::read(&first).unwrap(), b"one");
+        assert_eq!(std::fs::read(&second).unwrap(), b"two");
+
+        let (third, reused) = store_uploaded(dir.path(), "clip.mp4", b"six").unwrap();
+        assert!(!reused);
+        assert!(third.ends_with("clip-2.mp4"));
+    }
+
+    #[test]
+    fn cleanup_merges_duplicates_and_removes_unreferenced() {
+        let dir = TempDir::new("cleanup");
+        let keep = dir.path().join("episode.mp4");
+        let dup = dir.path().join("episode-1.mp4");
+        let other = dir.path().join("other.mp4");
+        let orphan = dir.path().join("orphan.mp4");
+        std::fs::write(&keep, b"episode-bytes").unwrap();
+        std::fs::write(&dup, b"episode-bytes").unwrap();
+        std::fs::write(&other, b"other").unwrap();
+        std::fs::write(&orphan, b"orphan").unwrap();
+
+        let scanned = scan_media(dir.path());
+        assert_eq!(
+            scanned.replacements.get(&canonical_key(&dup)),
+            Some(&keep.to_string_lossy().to_string())
+        );
+
+        let mut cfg = crate::config::Config::default();
+        cfg.playlist.items.push(program("a", &dup));
+        cfg.playlist.items.push(program("b", &other));
+        cfg.playlist.bumpers.push(crate::config::BumperEntry {
+            id: "b1".to_string(),
+            target_program_id: "a".to_string(),
+            at_into_program_ms: 0,
+            content: program("bumper", &dup),
+        });
+        let repointed = apply_replacements_to_cfg(&scanned.replacements, &mut cfg);
+        assert_eq!(repointed, 2);
+        assert_eq!(cfg.playlist.items[0].file_path, keep.to_string_lossy());
+        assert_eq!(cfg.playlist.items[1].file_path, other.to_string_lossy());
+        assert_eq!(
+            cfg.playlist.bumpers[0].content.file_path,
+            keep.to_string_lossy()
+        );
+
+        let referenced: HashSet<PathBuf> = collect_cfg_refs(&cfg)
+            .iter()
+            .map(|p| canonical_key(Path::new(p)))
+            .collect();
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        let (removed, freed) = prune_unreferenced(
+            &scanned.files,
+            &referenced,
+            future,
+            std::time::Duration::ZERO,
+        );
+        // Both the now-duplicate copy and the unreferenced orphan go away.
+        assert_eq!(removed, 2);
+        assert_eq!(freed, (b"episode-bytes".len() + b"orphan".len()) as u64);
+        assert_eq!(file_names(dir.path()), vec!["episode.mp4", "other.mp4"]);
+    }
+
+    #[test]
+    fn cleanup_keeps_recent_uploads_during_grace_period() {
+        let dir = TempDir::new("grace");
+        let fresh = dir.path().join("upload.mp4");
+        std::fs::write(&fresh, b"fresh").unwrap();
+        let scanned = scan_media(dir.path());
+        let (removed, _) = prune_unreferenced(
+            &scanned.files,
+            &HashSet::new(),
+            std::time::SystemTime::now(),
+            std::time::Duration::from_secs(600),
+        );
+        assert_eq!(removed, 0);
+        assert!(fresh.exists());
+    }
 }

@@ -88,16 +88,54 @@ pub fn preset_path(name: &str) -> PathBuf {
 }
 
 pub fn save(preset: &Preset) -> Result<PathBuf> {
-    let dir = presets_dir();
-    std::fs::create_dir_all(&dir)
-        .with_context(|| format!("create preset directory {}", dir.display()))?;
     let path = preset_path(&preset.name);
-    let body = serde_json::to_string_pretty(preset).context("serialize preset")?;
-    // Write-then-rename so a crash mid-save can't leave a truncated preset.
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, body).with_context(|| format!("write {}", tmp.display()))?;
-    std::fs::rename(&tmp, &path).with_context(|| format!("rename {}", path.display()))?;
+    save_at(&path, preset)?;
     Ok(path)
+}
+
+/// Write `preset` to an explicit path, atomically (write temp then rename).
+pub fn save_at(path: &Path, preset: &Preset) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("create preset directory {}", dir.display()))?;
+    }
+    let body = serde_json::to_string_pretty(preset).context("serialize preset")?;
+    // Per-save temp name: background media cleanup and a UI save can run at
+    // the same time, and a shared `.tmp` let one rename steal the other's.
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let tmp = path.with_extension(format!(
+        "json.tmp.{}.{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&tmp, body).with_context(|| format!("write {}", tmp.display()))?;
+    std::fs::rename(&tmp, path)
+        .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
+    Ok(())
+}
+
+/// Every readable saved preset together with the JSON file it came from.
+pub fn load_all_with_paths() -> Vec<(PathBuf, Preset)> {
+    let dir = presets_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(preset) = serde_json::from_str::<Preset>(&raw) else {
+            continue;
+        };
+        out.push((path, preset));
+    }
+    out
 }
 
 pub fn load(name: &str) -> Result<Preset> {

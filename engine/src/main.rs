@@ -192,6 +192,24 @@ async fn main() -> Result<()> {
     // offset, so a wrong PC clock can't move them. Syncs once right away.
     tokio::spawn(tvbs_engine::ntp::run(state.clone()));
 
+    // Housekeeping for the browser-upload cache (`media/`): merge duplicate
+    // copies left by older versions and remove files no playlist or preset
+    // references any more. Runs in the background so it never delays startup.
+    {
+        let cleanup_cfg = state.config.clone();
+        tokio::task::spawn_blocking(move || {
+            let stats = server::schedule_api::maintain_media_blocking(&cleanup_cfg);
+            if stats.removed_files > 0 || stats.repointed_refs > 0 {
+                info!(
+                    "media cleanup: removed {} unused file(s), freed {:.1} MB, merged {} duplicate reference(s)",
+                    stats.removed_files,
+                    stats.freed_bytes as f64 / (1024.0 * 1024.0),
+                    stats.repointed_refs
+                );
+            }
+        });
+    }
+
     // Watch the bridge files the OBS Lua script writes. Doing settings over a
     // file instead of HTTP is what keeps OBS from flashing console windows: the
     // script never has to shell out to curl, and it can read status.json to see
